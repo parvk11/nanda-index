@@ -11,8 +11,11 @@ from pymongo.errors import ConnectionFailure
 
 import urllib.parse
 
+from semantic_search import SemanticSearch
+
 app = Flask(__name__)
 CORS(app)
+semantic_search = SemanticSearch()
 
 # File to store the registry
 DEFAULT_PORT = 6900
@@ -202,8 +205,12 @@ def register():
         return jsonify({"error": "Missing agent_id or agent_url"}), 400
     
     agent_id = data['agent_id']
-    agent_url = data['agent_url'] 
-    api_url = data['api_url'] # URL for the API PORT
+    agent_url = data['agent_url']
+    api_url = data.get('api_url')
+    skills = data.get('skills', [])
+    modalities = data.get('modalities', [])
+    provider = data.get('provider', '')
+    description = data.get('description', '')
 
     # Store the agent URL in the registry
     registry[agent_id] = agent_url
@@ -217,9 +224,13 @@ def register():
         'alive': False,
         'assigned_to': None,
         'api_url': api_url,
-        'last_update': datetime.now().isoformat()
+        'last_update': datetime.now().isoformat(),
+        'skills': skills,
+        'modalities': modalities,
+        'provider': provider,
+        'description': description
     }
-    
+
     # Save the updated registry
     save_registry()
     
@@ -235,10 +246,18 @@ def lookup(id):
         # Direct lookup in agent registry
         agent_url = registry[id]
         api_url = registry['agent_status'][id].get('api_url')
+        capabilities = {
+            "skills": registry['agent_status'][id].get('skills', []),
+            "modalities": registry['agent_status'][id].get('modalities', []),
+            "languages": registry['agent_status'][id].get('languages', []),
+            "version": registry['agent_status'][id].get('version', '1.0'),
+            "provider": registry['agent_status'][id].get('provider', '')
+        }
         return jsonify({
             "agent_id": id, 
             "agent_url": agent_url,
-            "api_url": api_url
+            "api_url": api_url,
+            "capabilities": capabilities
         })
     
     # Next, try looking up by client_name
@@ -460,6 +479,204 @@ def get_mcp_server_details():
         
     except Exception as e:
         return jsonify({"error": f"Error retrieving MCP server details: {str(e)}"}), 500
+
+@app.route('/delete/<agent_id>', methods=['DELETE'])
+def delete_agent(agent_id):
+    """
+    Delete an agent from the registry
+    """
+    if agent_id not in registry or agent_id == 'agent_status':
+        return jsonify({"error": f"Agent '{agent_id}' not found"}), 404
+    
+    try:
+        # Check if agent is currently assigned to a client
+        assigned_client = None
+        if agent_id in registry.get('agent_status', {}):
+            assigned_client = registry['agent_status'][agent_id].get('assigned_to')
+        
+        # If assigned, remove from client registry
+        if assigned_client:
+            # Remove client assignment
+            if assigned_client in client_registry:
+                del client_registry[assigned_client]
+            
+            # Remove from agent_map
+            if 'agent_map' in client_registry and assigned_client in client_registry['agent_map']:
+                del client_registry['agent_map'][assigned_client]
+            
+            # Update client registry in MongoDB
+            try:
+                client_registry_col.delete_one({"client_name": assigned_client})
+            except Exception as e:
+                print(f"Error removing client from MongoDB: {e}")
+        
+        # Remove agent from registry
+        del registry[agent_id]
+        
+        # Remove agent status
+        if 'agent_status' in registry and agent_id in registry['agent_status']:
+            del registry['agent_status'][agent_id]
+        
+        # Remove from MongoDB
+        try:
+            agent_registry_col.delete_one({"agent_id": agent_id})
+        except Exception as e:
+            print(f"Error removing agent from MongoDB: {e}")
+        
+        # Save updated registries
+        save_client_registry()
+        save_registry()
+        
+        message = f"Agent {agent_id} deleted successfully"
+        if assigned_client:
+            message += f" (was assigned to {assigned_client})"
+        
+        return jsonify({
+            "status": "success",
+            "message": message,
+            "removed_client": assigned_client
+        })
+        
+    except Exception as e:
+        return jsonify({"error": f"Error deleting agent: {str(e)}"}), 500
+
+@app.route('/delete_multiple', methods=['DELETE'])
+def delete_multiple_agents():
+    """
+    Delete multiple agents from the registry
+    Expected JSON: {"agent_ids": ["agent1", "agent2", ...]}
+    """
+    data = request.json
+    if not data or 'agent_ids' not in data:
+        return jsonify({"error": "Missing agent_ids array"}), 400
+    
+    agent_ids = data['agent_ids']
+    if not isinstance(agent_ids, list):
+        return jsonify({"error": "agent_ids must be an array"}), 400
+    
+    deleted_agents = []
+    errors = []
+    removed_clients = []
+    
+    for agent_id in agent_ids:
+        try:
+            if agent_id not in registry or agent_id == 'agent_status':
+                errors.append(f"Agent '{agent_id}' not found")
+                continue
+            
+            # Check if agent is currently assigned to a client
+            assigned_client = None
+            if agent_id in registry.get('agent_status', {}):
+                assigned_client = registry['agent_status'][agent_id].get('assigned_to')
+            
+            # If assigned, remove from client registry
+            if assigned_client:
+                if assigned_client in client_registry:
+                    del client_registry[assigned_client]
+                
+                if 'agent_map' in client_registry and assigned_client in client_registry['agent_map']:
+                    del client_registry['agent_map'][assigned_client]
+                
+                removed_clients.append(assigned_client)
+                
+                # Remove from MongoDB
+                try:
+                    client_registry_col.delete_one({"client_name": assigned_client})
+                except Exception as e:
+                    print(f"Error removing client {assigned_client} from MongoDB: {e}")
+            
+            # Remove agent from registry
+            del registry[agent_id]
+            
+            # Remove agent status
+            if 'agent_status' in registry and agent_id in registry['agent_status']:
+                del registry['agent_status'][agent_id]
+            
+            # Remove from MongoDB
+            try:
+                agent_registry_col.delete_one({"agent_id": agent_id})
+            except Exception as e:
+                print(f"Error removing agent {agent_id} from MongoDB: {e}")
+            
+            deleted_agents.append(agent_id)
+            
+        except Exception as e:
+            errors.append(f"Error deleting {agent_id}: {str(e)}")
+    
+    # Save updated registries
+    save_client_registry()
+    save_registry()
+    
+    return jsonify({
+        "status": "completed",
+        "deleted_agents": deleted_agents,
+        "removed_clients": removed_clients,
+        "errors": errors,
+        "summary": f"Deleted {len(deleted_agents)} agents, removed {len(removed_clients)} client assignments"
+    })
+
+@app.route('/agents/detailed', methods=['GET'])
+def list_agents_detailed():
+    """
+    Return detailed information about all agents including their status and assignments
+    """
+    detailed_agents = {}
+    
+    for agent_id, agent_url in registry.items():
+        if agent_id == 'agent_status':
+            continue
+            
+        agent_info = {
+            "agent_url": agent_url,
+            "status": registry.get('agent_status', {}).get(agent_id, {})
+        }
+        
+        # Find which client this agent is assigned to
+        assigned_client = None
+        for client_name, client_agent_id in client_registry.get('agent_map', {}).items():
+            if client_agent_id == agent_id:
+                assigned_client = client_name
+                break
+        
+        agent_info["assigned_client"] = assigned_client
+        detailed_agents[agent_id] = agent_info
+    
+    return jsonify({
+        "agents": detailed_agents,
+        "total_agents": len(detailed_agents),
+        "total_assigned": len([a for a in detailed_agents.values() if a["assigned_client"]])
+    })
+
+
+@app.route('/discover', methods=['POST'])
+def discover():
+    body = request.json or {}
+
+    query = body.get("query", "")
+
+    for agent, agent_info in registry.items():
+        if agent in semantic_search.agent_ids or agent == 'agent_status':
+            continue
+        
+        agent_id = agent
+        status = registry['agent_status'].get(agent_id, {})
+        
+        agent_data = {
+            "agent_id": agent_id,
+            "skills": status.get("skills", []),
+            "capabilities": status.get("modalities", [])
+        }
+
+        agent_metadata = semantic_search._metadata_text(agent_data)
+        semantic_search.add_documents([agent_metadata], [agent_id])
+    
+    scores = semantic_search.search(query, top_k=5)  
+
+    return jsonify({
+        "query": query,
+        "results": scores
+    })  
+
 
 
 if __name__ == '__main__':
